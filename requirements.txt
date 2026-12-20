@@ -3,3 +3,4 @@ opencv-python-headless
 scikit-learn
 Pillow
 pydantic
+google-genai
