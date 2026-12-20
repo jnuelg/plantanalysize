@@ -1,22 +1,13 @@
 import os
 from typing import List
+import streamlit as st
 from pydantic import BaseModel, Field
 from PIL import Image
-from  import files
 from google import genai
 from google.genai import types
 
-try:
-    from  import userdata
-    api_key = userdata.get("GEMINI_API_KEY")
-except Exception:
-    api_key = None
-
-if not api_key:
-    api_key = os.environ.get("GEMINI_API_KEY") or input("Yeni Gemini API Anahtarını girin: ").strip()
-
-client = genai.Client(api_key=api_key)
 MODEL_ID = "gemini-3.5-flash-lite"
+MAX_KATMAN = 4
 
 
 class BesinOlasiligi(BaseModel):
@@ -66,50 +57,95 @@ KURALLAR:
 """
 
 
-def gorselleri_yukle() -> List[tuple]:
-    print("Lütfen bitkinin GENEL FORM ve YAKIN SÜRGÜN/YAPRAK fotoğraflarını yükleyin...")
-    uploaded = files.upload()
-    images = []
-    for filename in uploaded.keys():
-        try:
-            img = Image.open(filename).convert("RGB")
-            img.thumbnail((1600, 1600))
-            images.append((filename, img))
-        except Exception as e:
-            print(f"'{filename}' açılamadı: {e}")
-    return images
+def get_api_key(manuel_key: str) -> str:
+    if manuel_key and manuel_key.strip():
+        return manuel_key.strip()
+    try:
+        secret_key = st.secrets.get("GEMINI_API_KEY", "")
+        if secret_key:
+            return str(secret_key).strip()
+    except Exception:
+        pass
+    return os.environ.get("GEMINI_API_KEY", "").strip()
 
 
-def degerlendirmeyi_yazdir(sonuc: KatmanliDegerlendirme) -> None:
-    print("\n" + "=" * 75)
-    print(f"📌 {sonuc.katman_basligi} (Katman {sonuc.katman_no})")
-    print("=" * 75)
-    print(f"\nÖzet Gözlem:\n{sonuc.genel_gozlem_ozeti}\n")
+def gorseli_hazirla(uploaded_file) -> Image.Image:
+    img = Image.open(uploaded_file).convert("RGB")
+    img.thumbnail((1600, 1600))
+    return img
 
-    print("📊 Olasılık Sıralaması (Kesin Teşhis Değildir):")
+
+def degerlendirmeyi_goster(sonuc: KatmanliDegerlendirme) -> None:
+    st.subheader(f"📌 {sonuc.katman_basligi} (Katman {sonuc.katman_no})")
+    st.write(sonuc.genel_gozlem_ozeti)
+
+    st.markdown("#### 📊 Olasılık Sıralaması (Kesin Teşhis Değildir)")
     sirali = sorted(sonuc.olasilik_siralamasi, key=lambda x: x.olasilik_yuzdesi, reverse=True)
     for idx, item in enumerate(sirali, start=1):
-        print(f"\n  {idx}. {item.element_ve_durum} — Tahmini Olasılık: %{item.olasilik_yuzdesi}")
-        print(f"     • Görsel Dayanak: {item.gorsel_dayanak}")
-        print(f"     • Doğrulanacak Fiziksel İpuçları:")
-        for ipucu in item.dogrulanacak_fiziksel_ipuclari:
-            print(f"       - {ipucu}")
+        with st.container(border=True):
+            st.markdown(f"**{idx}. {item.element_ve_durum}** — Tahmini Olasılık: **%{item.olasilik_yuzdesi}**")
+            st.progress(min(max(item.olasilik_yuzdesi, 0), 100) / 100)
+            st.write(f"**Görsel Dayanak:** {item.gorsel_dayanak}")
+            if item.dogrulanacak_fiziksel_ipuclari:
+                st.write("**Doğrulanacak Fiziksel İpuçları:**")
+                for ipucu in item.dogrulanacak_fiziksel_ipuclari:
+                    st.markdown(f"- {ipucu}")
 
     if not sonuc.yeterli_dogrulama_saglandi_mi and sonuc.katman_sorulari:
-        print("\n🔎 Katmanlı Doğrulama Soruları:")
+        st.markdown("#### 🔎 Katmanlı Doğrulama Soruları")
         for q_idx, soru in enumerate(sonuc.katman_sorulari, start=1):
-            print(f"   {q_idx}) {soru}")
+            st.markdown(f"{q_idx}. {soru}")
+    else:
+        st.success("✅ Yeterli doğrulama bilgisi toplandı.")
 
 
-def katmanli_analiz_baslat(maks_katman: int = 4) -> None:
-    gorsel_listesi = gorselleri_yukle()
-    if not gorsel_listesi:
-        print("Hiç geçerli görsel yüklenmedi. İşlem sonlandırıldı.")
-        return
+st.set_page_config(page_title="Katmanlı Bitki Besin Analizi", layout="wide")
+st.title("🌿 Peyzaj Bitki Sağlığı — Katmanlı Olasılık Analizi")
+st.caption("Genel form ve yakın sürgün/yaprak fotoğraflarıyla katmanlı ön değerlendirme (kesin teşhis yerine geçmez).")
 
-    print(f"\n{len(gorsel_listesi)} görsel yüklendi: {[name for name, _ in gorsel_listesi]}")
-    bitki_turu = input("Bitki/ağaç türü (biliniyorsa yazın, yoksa Enter'a basın): ").strip() or "Belirtilmedi"
+if "chat" not in st.session_state:
+    st.session_state.chat = None
+if "gecmis" not in st.session_state:
+    st.session_state.gecmis = []
+if "aktif_sonuc" not in st.session_state:
+    st.session_state.aktif_sonuc = None
 
+with st.sidebar:
+    st.header("Ayarlar")
+    manuel_api_key = st.text_input(
+        "Gemini API Key (opsiyonel)",
+        type="password",
+        help="Streamlit Secrets veya ortam değişkeninde GEMINI_API_KEY tanımlıysa boş bırakabilirsiniz.",
+    )
+    bitki_turu = st.text_input("Bitki / Ağaç Türü", placeholder="Örn: Olea europaea veya Zea mays")
+    if st.button("Oturumu Sıfırla", use_container_width=True):
+        st.session_state.chat = None
+        st.session_state.gecmis = []
+        st.session_state.aktif_sonuc = None
+        st.rerun()
+
+col1, col2 = st.columns(2)
+with col1:
+    form_dosya = st.file_uploader("Genel Form Fotoğrafı", type=["jpg", "jpeg", "png", "webp"])
+with col2:
+    surgun_dosya = st.file_uploader("Yakın Sürgün / Yaprak Fotoğrafı", type=["jpg", "jpeg", "png", "webp"])
+
+preview_cols = st.columns(2)
+if form_dosya is not None:
+    preview_cols[0].image(form_dosya, caption="Genel Form", use_container_width=True)
+if surgun_dosya is not None:
+    preview_cols[1].image(surgun_dosya, caption="Yakın Sürgün / Yaprak", use_container_width=True)
+
+if st.button("Analizi Başlat", type="primary"):
+    api_key = get_api_key(manuel_api_key)
+    if not api_key:
+        st.error("Lütfen bir Gemini API Key girin veya Secrets / ortam değişkeni tanımlayın.")
+        st.stop()
+    if form_dosya is None and surgun_dosya is None:
+        st.error("En az bir fotoğraf yükleyin.")
+        st.stop()
+
+    client = genai.Client(api_key=api_key)
     chat = client.chats.create(
         model=MODEL_ID,
         config=types.GenerateContentConfig(
@@ -119,172 +155,67 @@ def katmanli_analiz_baslat(maks_katman: int = 4) -> None:
         ),
     )
 
-    ilk_mesaj_icerigi = [
-        f"Bitki/Ağaç Türü: {bitki_turu}\n"
+    tur_metni = (bitki_turu or "").strip() or "Belirtilmedi"
+    icerik = [
+        f"Bitki/Ağaç Türü: {tur_metni}\n"
         "Aşağıda bitkinin genel form ve/veya yakın sürgün/yaprak fotoğrafları yer alıyor. "
         "Katman 1 analizini yap; olasılık sıralaması, fiziksel doğrulama ipuçları ve ilk katman sorularını üret."
     ]
-    for dosya_adi, pil_img in gorsel_listesi:
-        ilk_mesaj_icerigi.append(f"Görsel Dosyası: {dosya_adi}")
-        ilk_mesaj_icerigi.append(pil_img)
+    for etiket, dosya in [("Genel form", form_dosya), ("Yakın sürgün/yaprak", surgun_dosya)]:
+        if dosya is not None:
+            icerik.append(f"Görsel Dosyası ({etiket}): {dosya.name}")
+            icerik.append(gorseli_hazirla(dosya))
 
-    response = chat.send_message(ilk_mesaj_icerigi)
-    sonuc = KatmanliDegerlendirme.model_validate_json(response.text)
-    degerlendirmeyi_yazdir(sonuc)
+    with st.spinner("Katman 1 analizi yapılıyor..."):
+        resp = chat.send_message(icerik)
+        sonuc = KatmanliDegerlendirme.model_validate_json(resp.text)
 
-    for katman in range(2, maks_katman + 1):
-        if sonuc.yeterli_dogrulama_saglandi_mi:
-            print("\n✅ Yeterli doğrulama bilgisi toplandı.")
-            break
+    st.session_state.chat = chat
+    st.session_state.aktif_sonuc = sonuc
+    st.session_state.gecmis = [{"role": "assistant", "sonuc": sonuc}]
 
-        print("\n" + "-" * 75)
-        kullanici_yaniti = input(
-            "Yukarıdaki sorulara yanıtlarınızı yazın (çıkmak için 'q' yazın): "
-        ).strip()
+if st.session_state.aktif_sonuc is not None:
+    st.divider()
+    degerlendirmeyi_goster(st.session_state.aktif_sonuc)
 
-        if kullanici_yaniti.lower() in {"q", "quit", "cik", "çık"}:
-            print("Analiz sonlandırıldı.")
-            break
+    mevcut_katman = st.session_state.aktif_sonuc.katman_no
+    yeterli = st.session_state.aktif_sonuc.yeterli_dogrulama_saglandi_mi
 
-        if not kullanici_yaniti:
-            kullanici_yaniti = "Bu katman için net bilgi verilmedi; mevcut bilgilerle devam et."
+    if not yeterli and mevcut_katman < MAX_KATMAN and st.session_state.chat is not None:
+        st.divider()
+        with st.form("katman_formu", clear_on_submit=True):
+            kullanici_yaniti = st.text_area(
+                f"Katman {mevcut_katman} sorularına yanıtlarınız",
+                placeholder="Yaprak yaşı, sulama/drenaj durumu, gübre geçmişi...",
+            )
+            gonder = st.form_submit_button("Yanıtı Gönder ve Sonraki Katmana Geç")
 
-        guncelleme_promptu = (
-            f"Kullanıcının Katman {sonuc.katman_no} sorularına verdiği yanıtlar:\n"
-            f"\"{kullanici_yaniti}\"\n\n"
-            f"Bu yanıtları dikkate alarak Katman {katman} değerlendirmesini yap: "
-            "olasılık yüzdelerini ve sıralamasını güncelle, doğrulanacak fiziksel ipuçlarını netleştir "
-            "ve gerekirse bir sonraki katmanın sorularını sor."
-        )
-        response = chat.send_message(guncelleme_promptu)
-        sonuc = KatmanliDegerlendirme.model_validate_json(response.text)
-        degerlendirmeyi_yazdir(sonuc)
+        if gonder:
+            yanit_temiz = (kullanici_yaniti or "").strip() or (
+                "Bu katman için net bilgi verilmedi; mevcut bilgilerle devam et."
+            )
+            sonraki_katman = mevcut_katman + 1
+            prompt = (
+                f"Kullanıcının Katman {mevcut_katman} sorularına verdiği yanıtlar:\n"
+                f"\"{yanit_temiz}\"\n\n"
+                f"Bu yanıtları dikkate alarak Katman {sonraki_katman} değerlendirmesini yap: "
+                "olasılık yüzdelerini ve sıralamasını güncelle, doğrulanacak fiziksel ipuçlarını netleştir "
+                "ve gerekirse bir sonraki katmanın sorularını sor."
+            )
+            with st.spinner(f"Katman {sonraki_katman} güncelleniyor..."):
+                resp = st.session_state.chat.send_message(prompt)
+                yeni_sonuc = KatmanliDegerlendirme.model_validate_json(resp.text)
 
+            st.session_state.gecmis.append({"role": "user", "text": yanit_temiz})
+            st.session_state.gecmis.append({"role": "assistant", "sonuc": yeni_sonuc})
+            st.session_state.aktif_sonuc = yeni_sonuc
+            st.rerun()
 
-katmanli_analiz_baslat(maks_katman=4)
-
-import os
-from typing import List, Optional
-from pydantic import BaseModel
-from PIL import Image
-import gradio as gr
-from google import genai
-from google.genai import types
-
-MODEL_ID = "gemini-3.5-flash-lite"
-
-
-class BesinOlasiligi(BaseModel):
-    element_ve_durum: str
-    olasilik_yuzdesi: int
-    gorsel_dayanak: str
-    dogrulanacak_fiziksel_ipuclari: List[str]
-
-
-class KatmanliDegerlendirme(BaseModel):
-    katman_no: int
-    katman_basligi: str
-    genel_gozlem_ozeti: str
-    olasilik_siralamasi: List[BesinOlasiligi]
-    katman_sorulari: List[str]
-    yeterli_dogrulama_saglandi_mi: bool
-
-
-SYSTEM_INSTRUCTION = """
-Sen Peyzaj Mimarlığı alanında uzmanlaşmış bir yapay zeka bitki sağlığı analiz asistanısın.
-ASLA kesin teşhis koyma; olasılık sıralaması, belirsizlik ve sahada doğrulanacak fiziksel ipuçları ver.
-Genel ağaç/bitki formu ile yakın sürgün/yaprak fotoğraflarını birlikte değerlendir.
-Katmanlı ilerle (yaşlı/genç doku, toprak nemi/drenaj, gübreleme geçmişi, çevresel etkenler).
-Yanıtları Türkçe yaz.
-"""
-
-
-def get_client(api_key_input: str) -> genai.Client:
-    key = (api_key_input or os.environ.get("GEMINI_API_KEY") or "").strip()
-    if not key:
-        raise gr.Error("Lütfen Gemini API Key girin.")
-    return genai.Client(api_key=key)
-
-
-def format_sonuc(sonuc: KatmanliDegerlendirme) -> str:
-    sirali = sorted(sonuc.olasilik_siralamasi, key=lambda x: x.olasilik_yuzdesi, reverse=True)
-    lines = [
-        f"### {sonuc.katman_basligi} (Katman {sonuc.katman_no})",
-        sonuc.genel_gozlem_ozeti,
-        "#### Olasılık Sıralaması (Kesin Teşhis Değildir)",
-    ]
-    for i, item in enumerate(sirali, start=1):
-        lines.append(f"**{i}. {item.element_ve_durum} — %{item.olasilik_yuzdesi}**")
-        lines.append(f"- Görsel dayanak: {item.gorsel_dayanak}")
-        lines.append("- Doğrulanacak fiziksel ipuçları: " + "; ".join(item.dogrulanacak_fiziksel_ipuclari))
-    if sonuc.katman_sorulari and not sonuc.yeterli_dogrulama_saglandi_mi:
-        lines.append("#### Katmanlı Doğrulama Soruları")
-        for idx, q in enumerate(sonuc.katman_sorulari, start=1):
-            lines.append(f"{idx}. {q}")
-    else:
-        lines.append("✅ Yeterli doğrulama bilgisi toplandı.")
-    return "\n".join(lines)
-
-
-def analiz_baslat(api_key_input, bitki_turu, genel_form, yakin_surgun):
-    if genel_form is None and yakin_surgun is None:
-        raise gr.Error("En az bir fotoğraf yükleyin.")
-    client = get_client(api_key_input)
-    chat = client.chats.create(
-        model=MODEL_ID,
-        config=types.GenerateContentConfig(
-            system_instruction=SYSTEM_INSTRUCTION,
-            response_mime_type="application/json",
-            response_schema=KatmanliDegerlendirme,
-        ),
-    )
-    icerik = [f"Bitki/Ağaç Türü: {(bitki_turu or '').strip() or 'Belirtilmedi'}\nKatman 1 analizini yap."]
-    for etiket, img in [("Genel form", genel_form), ("Yakın sürgün/yaprak", yakin_surgun)]:
-        if img is not None:
-            kopya = img.convert("RGB")
-            kopya.thumbnail((1600, 1600))
-            icerik.extend([f"Görsel: {etiket}", kopya])
-    resp = chat.send_message(icerik)
-    sonuc = KatmanliDegerlendirme.model_validate_json(resp.text)
-    rapor = format_sonuc(sonuc)
-    return rapor, [{"role": "assistant", "content": rapor}], {"chat": chat, "katman": sonuc.katman_no}
-
-
-def katman_yanitla(kullanici_yaniti, chatbot_msgs, state):
-    if not state or "chat" not in state:
-        raise gr.Error("Önce 'Analizi Başlat' butonuna basın.")
-    yanit = (kullanici_yaniti or "").strip()
-    if not yanit:
-        raise gr.Error("Bir yanıt yazın.")
-    chat = state["chat"]
-    sonraki = state["katman"] + 1
-    resp = chat.send_message(
-        f"Kullanıcının Katman {state['katman']} yanıtı: \"{yanit}\"\n"
-        f"Katman {sonraki} değerlendirmesini yap: olasılıkları güncelle, fiziksel ipuçlarını netleştir ve gerekirse yeni sorular sor."
-    )
-    sonuc = KatmanliDegerlendirme.model_validate_json(resp.text)
-    rapor = format_sonuc(sonuc)
-    msgs = list(chatbot_msgs) + [{"role": "user", "content": yanit}, {"role": "assistant", "content": rapor}]
-    return rapor, msgs, {"chat": chat, "katman": sonuc.katman_no}, ""
-
-
-with gr.Blocks(title="Katmanlı Bitki Besin Analizi") as demo:
-    gr.Markdown("## Peyzaj Bitki Sağlığı — Katmanlı Olasılık Analizi")
-    with gr.Row():
-        api_key_box = gr.Textbox(label="Gemini API Key", type="password")
-        turu_box = gr.Textbox(label="Bitki / Ağaç Türü", placeholder="Örn: Zea mays")
-    with gr.Row():
-        form_img = gr.Image(type="pil", label="Genel Form Fotoğrafı")
-        surgun_img = gr.Image(type="pil", label="Yakın Sürgün / Yaprak Fotoğrafı")
-    baslat_btn = gr.Button("Analizi Başlat", variant="primary")
-    rapor_out = gr.Markdown()
-    chat_out = gr.Chatbot(label="Katmanlı Doğrulama Geçmişi")
-    yanit_box = gr.Textbox(label="Katman Sorularına Yanıtınız")
-    gonder_btn = gr.Button("Yanıtı Gönder ve Güncelle")
-    session_state = gr.State({})
-
-    baslat_btn.click(analiz_baslat, [api_key_box, turu_box, form_img, surgun_img], [rapor_out, chat_out, session_state])
-    gonder_btn.click(katman_yanitla, [yanit_box, chat_out, session_state], [rapor_out, chat_out, session_state, yanit_box])
-
-demo.close()
-demo.launch()
+if len(st.session_state.gecmis) > 1:
+    with st.expander("Katman Geçmişi"):
+        for kayit in st.session_state.gecmis:
+            if kayit["role"] == "user":
+                st.markdown(f"**Kullanıcı yanıtı:** {kayit['text']}")
+            else:
+                s = kayit["sonuc"]
+                st.markdown(f"**Katman {s.katman_no} — {s.katman_basligi}:** {s.genel_gozlem_ozeti}")
